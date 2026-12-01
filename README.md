@@ -13,6 +13,35 @@ A Home Assistant Lovelace card that looks and behaves like the built-in alarm pa
 - **Three styles.** Default follows your theme and Home Assistant's alarm state colours. Bold and Light use a gradient tinted by state (disarmed, armed, pending, triggered).
 - **Visual editor.** No YAML needed.
 
+## Segmented layout (v1.2)
+
+An optional second layout: a status line with how long the alarm has been in its current state, every mode in one strip with the active one raised and coloured, and a row of doors and locks.
+
+| Disarmed | Armed, with an unlocked door |
+| --- | --- |
+| ![Segmented layout](images/segmented.png) | ![Segmented layout, armed](images/segmented-armed.png) |
+
+- **Status colours.** Green when disarmed, amber for home and custom modes, red for away and when triggered. Arming and pending states blink.
+- **Doors and locks.** Each tile pairs a door sensor with its lock or its security screen. A door that's open behind a closed screen shows blue as screened; an open screen, an open unscreened door or an unlocked lock shows amber and is counted in the status line.
+- **Back-compatible.** Leave `layout` out and the card looks exactly as before.
+
+```yaml
+layout: segmented
+doors:
+  - entity: binary_sensor.front_door
+    secondary: lock.front_door
+    name: Front
+  - entity: binary_sensor.dining_door
+    secondary: binary_sensor.dining_screen_door
+    name: Dining
+```
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `layout` | `classic` | `classic` is the built-in-style card; `segmented` is the layout above. `style` and `mode_buttons` apply to the classic layout only. |
+| `doors` | none | Segmented layout only. A list of `entity` (door sensor or lock), optional `secondary` (its lock or screen sensor) and optional `name`. |
+| `label_disarm`, `icon_disarm` | `Off`, `mdi:shield-check` | Label and icon of the disarm segment. |
+
 ## Installation
 
 ### HACS (custom repository)

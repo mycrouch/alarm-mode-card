@@ -1,12 +1,12 @@
 /*
- * Alarm Mode Card v1.1.0
+ * Alarm Mode Card v1.2.0
  * A Home Assistant alarm panel card that looks and behaves like the built-in
  * alarm panel, with a pickable icon and label on every arm button.
  * https://github.com/mycrouch/alarm-mode-card
  * MIT License - Jason Crouch
  */
 (() => {
-  const VERSION = "1.1.0";
+  const VERSION = "1.2.0";
   const TAG = "alarm-mode-card";
   const EDITOR_TAG = "alarm-mode-card-editor";
   const DOMAIN = "alarm_control_panel";
@@ -143,6 +143,8 @@
           return e ? this._hass.states[e]?.state ?? null : 0;
         }),
         normalise(this._config),
+        (Array.isArray(this._config.doors) ? this._config.doors : []).map((d) =>
+          [d.entity, d.secondary].map((e) => (e ? this._hass.states[e]?.state ?? null : 0))),
       ]);
       if (key === this._key) return;
       this._key = key;
@@ -162,6 +164,11 @@
       const active = this._activeAction(state);
       const transitional = ["arming", "pending", "disarming"].includes(lower);
       const triggered = lower === "triggered";
+
+      if (cfg.layout === "segmented") {
+        this._renderSegmented(st, { state, lower, unavailable, disarmed, active, transitional, triggered });
+        return;
+      }
 
       // header chip
       const chipIcon = active ? this._icon(active) : STATE_ICONS[lower] || "mdi:shield";
@@ -320,6 +327,181 @@
         })
       );
     }
+
+    // ---------------------------------------------------------------
+    // layout: segmented. One strip of modes, a status hero, and an
+    // optional row of doors and locks. Absent layout = classic card.
+    // ---------------------------------------------------------------
+    _doorTiles() {
+      const list = Array.isArray(this._config.doors) ? this._config.doors : [];
+      return list.map((d) => {
+        const p = d.entity ? this._hass.states[d.entity] : null;
+        const q = d.secondary ? this._hass.states[d.secondary] : null;
+        const isLock = (e) => String(e || "").startsWith("lock.");
+        const name = d.name || p?.attributes?.friendly_name || d.entity;
+        let line1 = "—", line2 = "", cls = "", icon = "mdi:door-closed";
+        const pOpen = p && !isLock(d.entity) && p.state === "on";
+        const pUnlocked = p && isLock(d.entity) && p.state !== "locked";
+        if (p) {
+          if (isLock(d.entity)) { line1 = pUnlocked ? "Unlocked" : "Locked"; icon = pUnlocked ? "mdi:lock-open-variant" : "mdi:lock"; }
+          else { line1 = pOpen ? "Open" : "Closed"; icon = pOpen ? "mdi:door-open" : "mdi:door-closed"; }
+        }
+        let qWarn = false, screened = false;
+        if (q) {
+          if (isLock(d.secondary)) { const u = q.state !== "locked"; line2 = u ? "Unlocked" : "Locked"; qWarn = u; }
+          else { const o = q.state === "on"; line2 = o ? "Screen open" : "Screened"; qWarn = o; screened = pOpen && !o; }
+        }
+        if (!p || p.state === "unavailable") cls = "na";
+        else if (pUnlocked || qWarn || (pOpen && !d.secondary)) cls = "warn";
+        else if (screened) cls = "screened";
+        return { name, line1, line2, cls, icon, entity: d.entity, open: pOpen, screened, warn: cls === "warn" };
+      });
+    }
+
+    _renderSegmented(st, f) {
+      const cfg = this._config;
+      const COL = { disarmed: "#2e9d5b", armed: "#f0a400", away: "#e5533d", pending: "#f0a400", triggered: "#e5533d", na: "#8d96a0" };
+      const mode = f.active;
+      const tone = f.unavailable ? "na" : f.triggered ? "triggered" : f.transitional ? "pending"
+        : f.disarmed ? "disarmed" : mode === "arm_away" || mode === "arm_vacation" ? "away" : "armed";
+      const col = cfg["color_" + (mode || (f.disarmed ? "disarm" : ""))] || COL[tone];
+
+      const stateLabel = f.disarmed ? (cfg.label_disarm || this._hass.formatEntityState?.(st) || "Disarmed")
+        : mode ? this._label(mode) : this._hass.formatEntityState?.(st) || f.state;
+
+      // "since" from last_changed, built from a Date (today shows the time, otherwise the date)
+      const since = new Date(st.last_changed);
+      const now = new Date();
+      const sameDay = since.toDateString() === now.toDateString();
+      const h = since.getHours(), mm = String(since.getMinutes()).padStart(2, "0");
+      const sinceTxt = sameDay ? `${h % 12 || 12}:${mm}${h < 12 ? "am" : "pm"}`
+        : since.toLocaleDateString(this._hass.locale?.language || "en-AU", { day: "numeric", month: "short" });
+
+      const doors = this._doorTiles();
+      const warn = doors.filter((d) => d.warn), screened = doors.filter((d) => d.screened);
+      let doorTxt = "";
+      if (doors.length) {
+        if (warn.length) doorTxt = warn.length === 1 ? `${warn[0].name}: ${[warn[0].line1, warn[0].line2].filter(Boolean).join(", ").toLowerCase()}` : `${warn.length} doors need attention`;
+        else if (screened.length) doorTxt = `${screened.length} door${screened.length > 1 ? "s" : ""} open behind screen${screened.length > 1 ? "s" : ""}`;
+        else doorTxt = "all doors secure";
+      }
+      const verb = f.triggered ? "Triggered" : f.transitional ? (this._hass.formatEntityState?.(st) || f.state) : f.disarmed ? "Disarmed" : "Armed";
+      const sub = [f.unavailable ? "Alarm unavailable" : `${verb} since ${sinceTxt}`, doorTxt].filter(Boolean).join(" · ");
+
+      // modes: disarm first, then the configured arm states; the active one is raised
+      const modes = ["disarm", ...this._states];
+      const seg = modes.map((a) => {
+        const on = a === "disarm" ? f.disarmed : a === mode;
+        const label = a === "disarm" ? (cfg.label_disarm || "Off") : this._label(a);
+        return `<button class="m${on ? " on" : ""}" data-action="${a}" ${f.unavailable ? "disabled" : ""} title="${esc(label)}">
+          <ha-icon icon="${esc(a === "disarm" ? (cfg.icon_disarm || "mdi:shield-check") : this._icon(a))}"></ha-icon><span>${esc(label)}</span></button>`;
+      }).join("");
+
+      // description (same rules as the classic layout)
+      const descKey = mode || (f.disarmed ? "disarm" : null);
+      let descHtml = "";
+      if (descKey && !f.unavailable) {
+        const text = cfg["description_" + descKey];
+        const check = cfg["check_" + descKey];
+        const cst = check ? this._hass.states[check] : null;
+        const bad = check && (!cst || ["off", "unavailable", "unknown"].includes(cst.state));
+        if (bad) {
+          const why = !cst ? "not found" : cst.state === "off" ? "is off" : "is " + cst.state;
+          descHtml = `<div class="desc warn"><ha-icon icon="mdi:alert"></ha-icon><span>${esc(text ? text + " — " : "")}${esc(cst?.attributes?.friendly_name || check)} ${why}</span></div>`;
+        } else if (text) descHtml = `<div class="desc">${esc(text)}</div>`;
+      }
+
+      // code entry, as in the classic layout
+      const fmt = st.attributes.code_format;
+      const needCode = !f.unavailable && fmt && (!f.disarmed || st.attributes.code_arm_required);
+      const codeHtml = needCode ? `<input class="code" type="password" autocomplete="off" ${fmt === "number" ? 'inputmode="numeric"' : ""} placeholder="${esc(this._hass.localize?.("ui.card.alarm_control_panel.code") || "Code")}">` : "";
+
+      const doorHtml = doors.length ? `<div class="doors" style="grid-template-columns:repeat(${Math.min(doors.length, 5)},minmax(0,1fr))">${doors.map((d) =>
+        `<button class="door ${d.cls}" data-e="${esc(d.entity)}"><span class="ic"><ha-icon icon="${d.icon}"></ha-icon></span><b>${esc(d.name)}</b><span>${esc(d.line1)}</span>${d.line2 ? `<span>${esc(d.line2)}</span>` : ""}</button>`).join("")}</div>` : "";
+
+      const shield = f.disarmed
+        ? `<path d="M-6,0 L-1.5,4.5 L6.5,-4" stroke="#fff" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>`
+        : f.triggered ? `<path d="M0,-7 v8 M0,5 v1" stroke="#fff" stroke-width="2.8" stroke-linecap="round"/>`
+        : `<rect x="-5" y="-2" width="10" height="8" rx="1.5" fill="#fff"/><path d="M-3,-2 v-3 a3 3 0 0 1 6 0 v3" stroke="#fff" stroke-width="2" fill="none"/>`;
+
+      this.shadowRoot.innerHTML = `
+        <style>
+          :host { display:block; }
+          ha-card { display:block; container-type:inline-size; padding:14px 16px 16px; box-sizing:border-box; height:100%; color:var(--primary-text-color, #212121); }
+          button { font:inherit; color:inherit; cursor:pointer; -webkit-tap-highlight-color:transparent; }
+          .head { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+          .t { font-size:16px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+          .pill { all:unset; cursor:pointer; display:inline-flex; align-items:center; gap:6px; font-size:13px; padding:5px 11px; border-radius:999px;
+            background:color-mix(in srgb, ${col} 13%, transparent); color:${col}; }
+          .pill i { width:8px; height:8px; border-radius:50%; background:${col}; }
+          .blink { animation:amc-blink 1s ease-in-out infinite; } @keyframes amc-blink { 50% { opacity:.35; } }
+          .hero { display:flex; gap:14px; align-items:center; margin:12px 0; }
+          .hero svg { flex:none; width:74px; height:62px; }
+          .hero .v { font-size:22px; line-height:1.2; }
+          .hero .s { font-size:12.5px; color:var(--secondary-text-color, #727272); line-height:1.4; }
+          .seg { display:grid; grid-auto-flow:column; grid-auto-columns:minmax(0,1fr); gap:4px; background:rgba(127,127,127,.1); border-radius:14px; padding:4px; }
+          .m { all:unset; cursor:pointer; display:flex; flex-direction:column; align-items:center; gap:4px; padding:10px 0 8px; border-radius:11px;
+            font-size:12px; color:var(--secondary-text-color, #727272); transition:background .15s, color .15s; }
+          .m ha-icon { --mdc-icon-size:22px; }
+          .m:hover { background:rgba(127,127,127,.08); }
+          .m.on { background:var(--ha-card-background, var(--card-background-color, #fff)); color:${col}; box-shadow:0 1px 3px rgba(0,0,0,.12); }
+          .m[disabled] { opacity:.4; cursor:default; }
+          .desc { display:flex; gap:8px; font-size:12.5px; line-height:1.4; color:var(--secondary-text-color, #727272); margin:10px 2px 0; }
+          .desc.warn ha-icon { --mdc-icon-size:16px; flex:none; color:var(--warning-color, #f0a400); }
+          .code { width:100%; box-sizing:border-box; margin-top:10px; padding:10px 12px; border-radius:12px; border:none; background:rgba(127,127,127,.1);
+            color:inherit; font-size:18px; text-align:center; letter-spacing:.3em; outline:none; }
+          .doors { display:grid; gap:6px; margin-top:12px; }
+          .door span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:100%; }
+          .door { all:unset; cursor:pointer; display:flex; flex-direction:column; align-items:center; gap:1px; font-size:10.5px; line-height:1.35;
+            color:var(--secondary-text-color, #727272); text-align:center; min-width:0; }
+          .door b { font-weight:500; font-size:11px; color:var(--primary-text-color, #212121); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:100%; }
+          .door .ic { width:34px; height:34px; border-radius:10px; background:rgba(127,127,127,.1); display:grid; place-items:center; margin-bottom:3px; }
+          .door .ic ha-icon { --mdc-icon-size:18px; color:#5f6770; }
+          .door.screened .ic { background:rgba(61,127,217,.12); } .door.screened .ic ha-icon { color:#3d7fd9; }
+          .door.warn .ic { background:rgba(240,164,0,.16); } .door.warn .ic ha-icon { color:#c98500; } .door.warn { color:#c98500; }
+          .door.na { opacity:.45; }
+          @container (max-width: 360px) {
+            .hero svg { width:58px; height:49px; } .hero .v { font-size:19px; }
+            .m span { font-size:11px; } .door .ic { width:30px; height:30px; } .door b { font-size:10.5px; } .door { font-size:10px; }
+          }
+        </style>
+        <ha-card>
+          <div class="head"><span class="t">${esc(cfg.name ?? st.attributes.friendly_name ?? cfg.entity)}</span>
+            <button class="pill${f.transitional || f.triggered ? " blink" : ""}"><i></i>${esc(stateLabel)}</button></div>
+          <div class="hero">
+            <svg viewBox="0 0 74 62">
+              <ellipse cx="37" cy="56" rx="30" ry="5" fill="#000" opacity=".06"/>
+              <polygon points="10,34 37,47 37,59 10,46" fill="#fbfbfc"/>
+              <polygon points="37,47 64,34 64,46 37,59" fill="#dfe3e7"/>
+              <polygon points="44,49 51,45.6 51,53.6 44,57" fill="#aab3bd"/>
+              <polygon points="5,35 37,50.5 37,46 37,8" fill="#8a929c"/>
+              <polygon points="37,8 37,50.5 69,35" fill="#737b86"/>
+              <g transform="translate(37,32) scale(.85)"><path d="M0,-17 L13,-12 V-1 C13,8 7,13 0,16 C-7,13 -13,8 -13,-1 V-12 Z" fill="${col}"/>${shield}</g>
+            </svg>
+            <div><div class="v">${esc(stateLabel)}</div><div class="s">${esc(sub)}</div></div>
+          </div>
+          <div class="seg">${seg}</div>
+          ${descHtml}
+          ${codeHtml}
+          ${doorHtml}
+        </ha-card>`;
+
+      const root = this.shadowRoot;
+      const more = (id) => this.dispatchEvent(new CustomEvent("hass-more-info", { bubbles: true, composed: true, detail: { entityId: id } }));
+      const input = root.querySelector(".code");
+      if (input) { input.value = this._code; input.addEventListener("input", () => (this._code = input.value)); } else this._code = "";
+      root.querySelector(".pill").addEventListener("click", () => more(cfg.entity));
+      root.querySelectorAll(".m").forEach((b) => b.addEventListener("click", () => {
+        const a = b.dataset.action;
+        const on = a === "disarm" ? f.disarmed : a === mode;
+        if (on) return;                                   // tapping the active mode does nothing
+        const data = { entity_id: cfg.entity };
+        if (this._code) data.code = this._code;
+        this._hass.callService(DOMAIN, ACTIONS[a].service, data);
+        this._code = "";
+      }));
+      root.querySelectorAll(".door").forEach((d) => d.addEventListener("click", () => d.dataset.e && more(d.dataset.e)));
+    }
   }
 
   class AlarmModeCardEditor extends HTMLElement {
@@ -348,6 +530,18 @@
       return [
         { name: "entity", required: true, selector: { entity: { domain: DOMAIN } } },
         { name: "name", selector: { text: {} } },
+        {
+          name: "layout",
+          selector: {
+            select: {
+              mode: "dropdown",
+              options: [
+                { value: "classic", label: "Classic (like the built-in alarm card)" },
+                { value: "segmented", label: "Segmented (mode strip, status and doors)" },
+              ],
+            },
+          },
+        },
         {
           name: "states",
           selector: { select: { multiple: true, mode: "list", options: ARM_ACTIONS.map((a) => ({ value: a, label: ACTIONS[a].label })) } },
@@ -383,6 +577,7 @@
         section("Extra states that count as this mode (comma separated)", "alias_", () => ({ text: {} })),
         section("Description shown while a mode is active", "description_", () => ({ text: {} })),
         section("Entity that must be on for the description to hold (optional)", "check_", () => ({ entity: {} })),
+        { name: "doors", selector: { object: {} } },
       ];
     }
 
@@ -390,9 +585,11 @@
       const fixed = {
         entity: "Alarm entity",
         name: "Name (optional)",
-        states: "Arm buttons",
+        states: "Arm modes",
         mode_buttons: "Button behaviour",
-        style: "Style",
+        style: "Style (classic layout)",
+        layout: "Layout",
+        doors: "Doors and locks (segmented layout): list of entity, secondary, name",
         show_labels: "Show labels under icons",
       };
       if (fixed[s.name]) return fixed[s.name];
@@ -425,7 +622,7 @@
       }
       this._form.hass = this._hass;
       this._form.schema = this._schema();
-      this._form.data = { mode_buttons: "auto", style: "default", show_labels: true, states: DEFAULT_STATES, ...this._config };
+      this._form.data = { layout: "classic", mode_buttons: "auto", style: "default", show_labels: true, states: DEFAULT_STATES, ...this._config };
     }
   }
 
